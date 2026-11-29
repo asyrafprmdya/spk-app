@@ -1,14 +1,16 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import PriceMap from "./PriceMap";
-import { ahp, phones } from "@/lib/data";
+import { ahp, modelParams, phones, ranges } from "@/lib/data";
 import { analyze, CR_LIMIT, EQUAL, PAIRS, SAATY, TEMPLATES } from "@/lib/ahp";
-import { predictAlt, rankPool } from "@/lib/multi";
+import { predictAlt } from "@/lib/multi";
 import type { UserAlt } from "@/lib/multi";
+import { predictSegment } from "@/lib/predict";
 import type { Prediction } from "@/lib/predict";
 import { validateInput } from "@/lib/recommend";
-import type { PhoneInput, Segment } from "@/lib/types";
+import { normalizeWeights, topsis } from "@/lib/topsis";
+import type { Bounds, PhoneInput, Segment } from "@/lib/types";
 
 const FIELDS = [
   { k: "ram", l: "RAM", u: "GB", min: 2, max: 16, step: 1, req: true },
@@ -26,27 +28,35 @@ const FIELDS = [
 ] as const;
 
 type Vals = Record<string, string>;
-const SEGS: Segment[] = ["Budget", "Mid-range", "Flagship"];
+type FlowStep = 1 | 2 | 3 | 4;
+
+const SEGS: Segment[] = ["Mid-range", "Flagship", "Budget"];
+const ALL_SEGS: Segment[] = ["Budget", "Mid-range", "Flagship"];
 const COLOR: Record<Segment, string> = { Budget: "var(--budget)", "Mid-range": "var(--mid)", Flagship: "var(--flag)" };
 const LET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const COLS = ["nama", ...FIELDS.map((x) => x.k)];
+const PAGE_SIZE = 10;
 
 const MODEL_STEPS = [
-  { text: "Menyiapkan vektor fitur & imputasi median...", pct: 32 },
-  { text: "Menjalankan 150 pohon keputusan Random Forest...", pct: 74 },
-  { text: "Menghitung peringkat TOPSIS dengan bobot Saaty...", pct: 100 },
+  { text: "Menyiapkan vektor fitur & imputasi median...", pct: 35 },
+  { text: "Menjalankan 150 pohon keputusan Random Forest...", pct: 78 },
+  { text: "Menyusun tabel hasil pelabelan kelas...", pct: 100 },
 ];
 
-const DIRECT_STEPS = [
-  { text: "Menormalisasi matriks keputusan & bobot AHP...", pct: 48 },
-  { text: "Menghitung jarak solusi ideal & skor TOPSIS...", pct: 100 },
+const RANK_STEPS = [
+  { text: "Menormalisasi matriks alternatif & bobot Saaty...", pct: 50 },
+  { text: "Menghitung solusi ideal & peringkat TOPSIS...", pct: 100 },
 ];
 
 const blank = (): Vals => Object.fromEntries(FIELDS.map((f) => [f.k, ""]));
 const f = (n: number, d = 2) => n.toFixed(d).replace(".", ",");
 const pct = (n: number, d = 0) => f(n * 100, d) + "%";
 const toInput = (v: Vals) => Object.fromEntries(FIELDS.map((fl) => [fl.k, v[fl.k].trim() === "" ? null : Number(v[fl.k])])) as unknown as PhoneInput;
-const goto = (id: string) => document.getElementById(id)?.scrollIntoView({ behavior: "smooth" });
+const goto = (id: string) => {
+  window.setTimeout(() => {
+    document.getElementById(id)?.scrollIntoView({ behavior: "smooth" });
+  }, 60);
+};
 
 const saatyLabel = (v: number, a: string, b: string) => {
   if (v === 1) return "1 — Sama penting";
@@ -86,159 +96,71 @@ function downloadTemplate() {
   a.click();
 }
 
-type BobotProps = {
-  seg: Segment;
-  customPairs: number[] | null;
-  weights: number[];
-  analysis: ReturnType<typeof analyze> | null;
-  onChangePairs: (next: number[] | null) => void;
-};
+interface LabeledEntry {
+  key: string;
+  uid: string | null;
+  name: string;
+  spec: string;
+  predictedClass: Segment;
+  probability: number;
+  ambiguous: boolean;
+  values: number[];
+}
 
-function BobotSection({ seg, customPairs, weights, analysis, onChangePairs }: BobotProps) {
-  const crit = ahp.criteria;
-  const [focusCrit, setFocusCrit] = useState<number>(6);
+interface RankedRow {
+  key: string;
+  uid: string | null;
+  name: string;
+  sub: string;
+  predictedClass: Segment | null;
+  closeness: number;
+  rank: number;
+}
 
-  const openMatrix = () => {
-    const preset = TEMPLATES.find((t) => t.id === seg)?.pairs ?? EQUAL;
-    onChangePairs([...preset]);
-  };
+const mm = (v: number, b: Bounds) => (v - b.min) / (b.max - b.min);
 
-  const updatePair = (index: number, value: number) => {
-    const base = customPairs ?? EQUAL;
-    onChangePairs(base.map((x, i) => (i === index ? value : x)));
-  };
-
-  const visiblePairs = PAIRS.map((pair, k) => ({ pair, k })).filter(
-    ({ pair }) => focusCrit === -1 || pair[0] === focusCrit || pair[1] === focusCrit,
-  );
-
-  return (
-    <section className="step" id="bobot">
-      <h2><span>2</span>Bobot kriteria</h2>
-      <p className="hint">Tentukan bobot kriteria lewat matriks perbandingan prioritas Saaty (skala 1 sampai 9) sebelum menjalankan prediksi dan pemeringkatan.</p>
-
-      <div className="presets">
-        <button aria-pressed={Boolean(customPairs)} onClick={openMatrix}>Matriks Saaty (1–9)</button>
-        <button aria-pressed={!customPairs} onClick={() => onChangePairs(null)}>Otomatis ({seg})</button>
-      </div>
-
-      <div className="cols">
-        <div>
-          {customPairs ? (
-            <>
-              <div className="presets" style={{ marginBottom: 10 }}>
-                {crit.map((c, idx) => (
-                  <button key={c.code} aria-pressed={focusCrit === idx} onClick={() => setFocusCrit(idx)}>
-                    {c.name}
-                  </button>
-                ))}
-                <button aria-pressed={focusCrit === -1} onClick={() => setFocusCrit(-1)}>
-                  Semua ({PAIRS.length})
-                </button>
-              </div>
-
-              <div className="pairs">
-                {visiblePairs.map(({ pair: [i, j], k }) => (
-                  <div className="pr" key={k}>
-                    <label htmlFor={`pr${k}`}>{crit[i].name} <small>vs</small> {crit[j].name}</label>
-                    <select
-                      id={`pr${k}`}
-                      value={Math.max(0, SAATY.indexOf(customPairs[k]))}
-                      onChange={(e) => updatePair(k, SAATY[Number(e.target.value)])}
-                    >
-                      {SAATY.map((s, x) => (
-                        <option key={x} value={x}>{saatyLabel(s, crit[i].name, crit[j].name)}</option>
-                      ))}
-                    </select>
-                  </div>
-                ))}
-              </div>
-
-              <div className="presets" style={{ marginTop: 12 }}>
-                {TEMPLATES.map((t) => (
-                  <button key={t.id} onClick={() => onChangePairs([...t.pairs])}>Preset {t.id}</button>
-                ))}
-                <button onClick={() => onChangePairs([...EQUAL])}>Reset 1:1</button>
-              </div>
-            </>
-          ) : (
-            <p className="hint">
-              Menggunakan bobot matriks Saaty bawaan segmen <b>{seg}</b>. Klik <b>Matriks Saaty (1–9)</b> untuk mengatur perbandingan prioritas sendiri.
-            </p>
-          )}
-        </div>
-
-        <div>
-          <h3>Bobot hasil</h3>
-          {crit.map((c, j) => (
-            <div className="wb" key={c.code}>
-              <span>{c.name}{c.type === "cost" ? " (cost)" : ""}</span>
-              <span className="wt"><i style={{ width: `${(weights[j] / 0.6) * 100}%` }} /></span>
-              <b>{pct(weights[j])}</b>
-            </div>
-          ))}
-
-          {analysis ? (
-            <div className={analysis.consistent ? "cons ok" : "cons bad"} role="status">
-              <b>{analysis.consistent ? "Konsisten" : "Belum konsisten"}: CR = {f(analysis.cr, 3)}</b>
-              <span>λmax {f(analysis.lambdaMax, 3)}, CI {f(analysis.ci, 3)}, RI 1,32, batas CR {f(CR_LIMIT, 1)}</span>
-              {!analysis.consistent && (
-                <span>
-                  Paling bertentangan: {crit[analysis.worst.i].name} vs {crit[analysis.worst.j].name}. Saran: {saatyLabel(analysis.worst.suggest, crit[analysis.worst.i].name, crit[analysis.worst.j].name)}.{" "}
-                  <button
-                    className="lnk"
-                    onClick={() => {
-                      updatePair(analysis.worst.k, analysis.worst.suggest);
-                      if (focusCrit !== -1) setFocusCrit(analysis.worst.i);
-                    }}
-                  >
-                    Terapkan saran
-                  </button>
-                </span>
-              )}
-            </div>
-          ) : (
-            <div className="cons ok">
-              <b>Bobot literatur: CR = {f(ahp.segments[seg].cr, 3)}</b>
-              <span>Sudah lolos uji konsistensi.</span>
-            </div>
-          )}
-        </div>
-      </div>
-    </section>
-  );
+function userMetricValues(i: PhoneInput): number[] {
+  const r = ranges.minmaxReference;
+  const n = (x: unknown) => x as number;
+  const c5 = (mm(n(i.ppi), r.ppi) + mm(n(i.refreshRate), r.refreshRate)) / 2;
+  const c6 = (mm(n(i.cpu), r.cpu) + mm(n(i.gpu), r.gpu)) / 2;
+  return [n(i.ram), n(i.storage), n(i.battery), n(i.camera), c5, c6, n(i.price)];
 }
 
 export default function Dashboard() {
   const cnt = useRef(0);
   const timers = useRef<number[]>([]);
-  const initialAlts = useRef<UserAlt[]>(templateAlts());
 
-  const [alts, setAlts] = useState<UserAlt[]>(() => initialAlts.current);
+  const [unlockedStep, setUnlockedStep] = useState<FlowStep>(1);
+
+  const [alts, setAlts] = useState<UserAlt[]>([]);
   const [form, setForm] = useState<{ name: string; vals: Vals; srcId: number | null }>({ name: "", vals: blank(), srcId: null });
   const [formErr, setFormErr] = useState<string[]>([]);
   const [brand, setBrand] = useState("");
-  const [customPairs, setCustomPairs] = useState<number[] | null>(() => [...(TEMPLATES.find((t) => t.id === "Mid-range")?.pairs ?? EQUAL)]);
   const [note, setNote] = useState("");
 
-  // Pilihan pengguna: prediksi kelas pakai model Random Forest atau tidak
-  const [useModel, setUseModel] = useState<boolean>(true);
-  const [manualSeg, setManualSeg] = useState<Segment>("Mid-range");
-  const [segOverride, setSegOverride] = useState<"auto" | Segment>("auto");
+  const [customPairs, setCustomPairs] = useState<number[]>([...EQUAL]);
+  const [focusCrit, setFocusCrit] = useState<number>(6);
 
-  // Snapshot hasil eksekusi setelah langkah 1 & 2 selesai
-  const [hasProcessed, setHasProcessed] = useState<boolean>(true);
-  const [processedWithModel, setProcessedWithModel] = useState<boolean>(true);
-  const [predMap, setPredMap] = useState<Record<string, Prediction>>(() =>
-    Object.fromEntries(initialAlts.current.map((a) => [a.uid, predictAlt(a)])),
-  );
-  const [dirty, setDirty] = useState<boolean>(false);
+  const [modelChoice, setModelChoice] = useState<"use" | "skip" | null>(null);
+  const [modelConfirmed, setModelConfirmed] = useState<boolean>(false);
+  const [selectedClasses, setSelectedClasses] = useState<Segment[]>(["Mid-range", "Flagship"]);
+  const [noClassFilter, setNoClassFilter] = useState<boolean>(false);
+  const [labelPage, setLabelPage] = useState<number>(0);
 
-  const [loading, setLoading] = useState<{ active: boolean; step: number; title: string; withModel: boolean }>({
+  const [finalResult, setFinalResult] = useState<{
+    usedModel: boolean;
+    activeClasses: Segment[];
+    noFilter: boolean;
+    rows: RankedRow[];
+  } | null>(null);
+
+  const [loading, setLoading] = useState<{ active: boolean; step: number; title: string; steps: { text: string; pct: number }[]; showSegs: boolean }>({
     active: false,
     step: 0,
     title: "",
-    withModel: true,
+    steps: MODEL_STEPS,
+    showSegs: true,
   });
 
   const clearTimers = () => {
@@ -248,80 +170,145 @@ export default function Dashboard() {
 
   useEffect(() => clearTimers, []);
 
-  const executePipeline = (targetAlts: UserAlt[], withModel: boolean, title: string, after?: () => void) => {
-    if (targetAlts.length === 0) return;
+  const runLoader = (
+    title: string,
+    steps: { text: string; pct: number }[],
+    showSegs: boolean,
+    onDone: () => void,
+  ) => {
     clearTimers();
+    setLoading({ active: true, step: 0, title, steps, showSegs });
 
-    if (withModel) {
-      setLoading({ active: true, step: 0, title, withModel: true });
+    if (steps.length >= 3) {
       timers.current = [
-        window.setTimeout(() => setLoading({ active: true, step: 1, title, withModel: true }), 450),
-        window.setTimeout(() => setLoading({ active: true, step: 2, title, withModel: true }), 950),
+        window.setTimeout(() => setLoading({ active: true, step: 1, title, steps, showSegs }), 420),
+        window.setTimeout(() => setLoading({ active: true, step: 2, title, steps, showSegs }), 880),
         window.setTimeout(() => {
-          const nextMap: Record<string, Prediction> = {};
-          targetAlts.forEach((a) => {
-            nextMap[a.uid] = predictAlt(a);
-          });
-          setPredMap(nextMap);
-          setProcessedWithModel(true);
-          setHasProcessed(true);
-          setDirty(false);
-          setSegOverride("auto");
-          after?.();
-          setLoading({ active: false, step: 0, title: "", withModel: true });
-          goto("hasil");
-        }, 1450),
+          setLoading((s) => ({ ...s, active: false }));
+          onDone();
+        }, 1350),
       ];
     } else {
-      setLoading({ active: true, step: 0, title, withModel: false });
       timers.current = [
-        window.setTimeout(() => setLoading({ active: true, step: 1, title, withModel: false }), 400),
+        window.setTimeout(() => setLoading({ active: true, step: 1, title, steps, showSegs }), 380),
         window.setTimeout(() => {
-          setProcessedWithModel(false);
-          setHasProcessed(true);
-          setDirty(false);
-          after?.();
-          setLoading({ active: false, step: 0, title: "", withModel: false });
-          goto("hasil");
-        }, 850),
+          setLoading((s) => ({ ...s, active: false }));
+          onDone();
+        }, 780),
       ];
     }
   };
 
-  const brands = Array.from(new Set(phones.map((p) => p.brand))).sort();
-  const firstPredSeg = alts.length > 0 ? predMap[alts[0].uid]?.segment : undefined;
-  const activeSeg: Segment = processedWithModel
-    ? (segOverride === "auto" ? (firstPredSeg ?? manualSeg) : segOverride)
-    : manualSeg;
+  const datasetPredictions = useMemo(() => {
+    return phones
+      .filter((p) => p.price !== null)
+      .map((p) => {
+        const pred = predictSegment(p, modelParams);
+        const rec = p as unknown as Record<string, number>;
+        return {
+          phone: p,
+          pred,
+          values: ahp.criteria.map((c) => rec[c.field]),
+        };
+      });
+  }, []);
 
-  const analysis = customPairs ? analyze(customPairs) : null;
-  const weights = analysis ? analysis.weights : ahp.segments[activeSeg].weights;
-  const rows = hasProcessed && alts.length > 0 ? rankPool(alts, activeSeg, weights) : [];
-  const top = rows.slice(0, 10);
-  const mine = rows.filter((r) => r.uid && r.rank > 10);
-  const topIds = top.filter((r) => r.key.startsWith("p")).map((r) => Number(r.key.slice(1)));
-  const letter = (uid: string | null) => LET[alts.findIndex((a) => a.uid === uid)] ?? "?";
+  const userPredictions = useMemo(() => {
+    const map: Record<string, Prediction> = {};
+    alts.forEach((a) => {
+      map[a.uid] = predictAlt(a);
+    });
+    return map;
+  }, [alts]);
+
+  const labeledTableRows: LabeledEntry[] = useMemo(() => {
+    const skip = new Set(alts.map((a) => a.srcId).filter((x): x is number => x !== null));
+    const userEntries: LabeledEntry[] = alts.map((a) => {
+      const p = userPredictions[a.uid];
+      return {
+        key: `u_${a.uid}`,
+        uid: a.uid,
+        name: a.name,
+        spec: `${a.input.ram}/${a.input.storage} GB, ${a.input.battery} mAh, $${a.input.price}`,
+        predictedClass: p.segment,
+        probability: p.probabilities[p.segment],
+        ambiguous: p.ambiguous,
+        values: userMetricValues(a.input),
+      };
+    });
+    const poolEntries: LabeledEntry[] = datasetPredictions
+      .filter((item) => !skip.has(item.phone.id))
+      .map((item) => ({
+        key: `p_${item.phone.id}`,
+        uid: null,
+        name: `${item.phone.brand} ${item.phone.ram}/${item.phone.storage}`,
+        spec: `${item.phone.battery} mAh, ${item.phone.camera} MP, $${Math.round(item.phone.price as number)}`,
+        predictedClass: item.pred.segment,
+        probability: item.pred.probabilities[item.pred.segment],
+        ambiguous: item.pred.ambiguous,
+        values: item.values,
+      }));
+    return [...userEntries, ...poolEntries];
+  }, [alts, userPredictions, datasetPredictions]);
+
+  const brands = useMemo(() => Array.from(new Set(phones.map((p) => p.brand))).sort(), []);
+  const analysis = useMemo(() => analyze(customPairs), [customPairs]);
+  const weights = analysis.weights;
+  const crit = ahp.criteria;
+
+  const invalidateDownstream = (maxKeep: FlowStep) => {
+    setFinalResult(null);
+    if (maxKeep < 3) {
+      setModelChoice(null);
+      setModelConfirmed(false);
+    }
+    setUnlockedStep((prev) => (prev > maxKeep ? maxKeep : prev));
+  };
+
+  const startTemplate = () => {
+    const tpl = templateAlts();
+    const midPreset = TEMPLATES.find((t) => t.id === "Mid-range")?.pairs ?? EQUAL;
+    setAlts(tpl);
+    setCustomPairs([...midPreset]);
+    setNote("");
+    setModelChoice(null);
+    setModelConfirmed(false);
+    setSelectedClasses(["Mid-range", "Flagship"]);
+    setNoClassFilter(false);
+    setLabelPage(0);
+    setFinalResult(null);
+    setUnlockedStep(3);
+    goto("prediksi");
+  };
+
+  const startManual = () => {
+    setAlts([]);
+    setForm({ name: "", vals: blank(), srcId: null });
+    setFormErr([]);
+    setCustomPairs([...EQUAL]);
+    setNote("");
+    setModelChoice(null);
+    setModelConfirmed(false);
+    setSelectedClasses(["Mid-range", "Flagship"]);
+    setNoClassFilter(false);
+    setLabelPage(0);
+    setFinalResult(null);
+    setUnlockedStep(1);
+    goto("alternatif");
+  };
 
   const tryAdd = (name: string, vals: Vals, srcId: number | null) => {
     const input = toInput(vals);
     const v = validateInput(input);
     if (v.errors.length) return v.errors;
     setAlts((a) => [...a, { uid: `u${++cnt.current}`, name: name.trim() || `Alternatif ${a.length + 1}`, srcId, input }]);
-    if (hasProcessed) setDirty(true);
+    invalidateDownstream(1);
     return [];
   };
 
   const removeAlt = (uid: string) => {
-    setAlts((l) => {
-      const next = l.filter((y) => y.uid !== uid);
-      if (next.length === 0) {
-        setHasProcessed(false);
-        setDirty(false);
-      } else if (hasProcessed) {
-        setDirty(true);
-      }
-      return next;
-    });
+    setAlts((l) => l.filter((y) => y.uid !== uid));
+    invalidateDownstream(1);
   };
 
   const pickPhone = (id: number) => {
@@ -361,51 +348,162 @@ export default function Dashboard() {
       const msg = `${ok} alternatif dari CSV ditambahkan.${bad.length ? ` Dilewati karena tidak valid: ${bad.join(", ")}.` : ""}`;
       if (next.length > 0) {
         setAlts((a) => [...a, ...next]);
-        if (hasProcessed) setDirty(true);
+        invalidateDownstream(1);
       }
       setNote(msg);
     });
   };
 
-  const startTemplate = () => {
-    const tpl = templateAlts();
-    const midPreset = TEMPLATES.find((t) => t.id === "Mid-range")?.pairs ?? EQUAL;
-    setAlts(tpl);
-    setCustomPairs([...midPreset]);
-    setUseModel(true);
-    setNote("");
-    executePipeline(tpl, true, "Memprediksi 3 kandidat template");
+  const updatePair = (index: number, value: number) => {
+    setCustomPairs((prev) => prev.map((x, i) => (i === index ? value : x)));
+    invalidateDownstream(2);
   };
 
-  const startManual = () => {
-    setAlts([]);
-    setForm({ name: "", vals: blank(), srcId: null });
-    setFormErr([]);
-    setCustomPairs([...EQUAL]);
-    setPredMap({});
-    setHasProcessed(false);
-    setDirty(false);
-    setNote("");
-    goto("alternatif");
-  };
-
-  const handleRunStep = () => {
-    if (alts.length === 0) {
-      goto("alternatif");
-      return;
+  const handleSelectModelChoice = (choice: "use" | "skip") => {
+    setFinalResult(null);
+    setUnlockedStep(3);
+    if (choice === "use") {
+      setModelChoice("use");
+      setModelConfirmed(false);
+    } else {
+      setModelChoice("skip");
+      setModelConfirmed(false);
+      setNoClassFilter(true);
     }
-    const title = useModel
-      ? `Memprediksi kelas ${alts.length} alternatif`
-      : `Menghitung peringkat ${alts.length} alternatif`;
-    executePipeline(alts, useModel, title);
   };
 
-  const mism = processedWithModel
-    ? alts.map((a, i) => ({ a, i, p: predMap[a.uid] })).filter(({ p }) => p && p.segment !== activeSeg)
-    : [];
+  const handleConfirmUseModel = () => {
+    runLoader("Menjalankan pelabelan model Random Forest", MODEL_STEPS, true, () => {
+      setModelConfirmed(true);
+      setLabelPage(0);
+    });
+  };
 
-  const stepsList = loading.withModel ? MODEL_STEPS : DIRECT_STEPS;
-  const currentStep = stepsList[loading.step] ?? stepsList[0];
+  const handleCancelUseModel = () => {
+    setModelChoice(null);
+    setModelConfirmed(false);
+    setFinalResult(null);
+    setUnlockedStep(3);
+  };
+
+  const toggleClassCheckbox = (seg: Segment) => {
+    setFinalResult(null);
+    setUnlockedStep(3);
+    setNoClassFilter(false);
+    setSelectedClasses((prev) => {
+      const exists = prev.includes(seg);
+      return exists ? prev.filter((s) => s !== seg) : [...prev, seg];
+    });
+  };
+
+  const handleSelectNoChoice = () => {
+    setFinalResult(null);
+    setUnlockedStep(3);
+    setSelectedClasses([]);
+    setNoClassFilter(true);
+  };
+
+  const canProceedSketch =
+    modelChoice === "skip" ||
+    (modelChoice === "use" && modelConfirmed && (noClassFilter || selectedClasses.length > 0));
+
+  const handleSketchNext = () => {
+    if (!canProceedSketch || alts.length === 0) return;
+
+    const usedModel = modelChoice === "use";
+    const allowedClasses: Segment[] =
+      !usedModel || noClassFilter ? [...ALL_SEGS] : [...selectedClasses];
+
+    runLoader("Menghitung peringkat TOPSIS", RANK_STEPS, false, () => {
+      const skipIds = new Set(alts.map((a) => a.srcId).filter((x): x is number => x !== null));
+
+      const userItems = alts
+        .map((a) => {
+          const pred = userPredictions[a.uid];
+          return {
+            key: `u${a.uid}`,
+            uid: a.uid as string | null,
+            name: a.name,
+            sub: `${a.input.ram}/${a.input.storage}, ${a.input.battery} mAh, $${a.input.price}`,
+            predictedClass: usedModel ? pred.segment : null,
+            v: userMetricValues(a.input),
+          };
+        })
+        .filter((item) => !usedModel || noClassFilter || (item.predictedClass && allowedClasses.includes(item.predictedClass)));
+
+      const finalUserItems =
+        userItems.length > 0
+          ? userItems
+          : alts.map((a) => ({
+              key: `u${a.uid}`,
+              uid: a.uid as string | null,
+              name: a.name,
+              sub: `${a.input.ram}/${a.input.storage}, ${a.input.battery} mAh, $${a.input.price}`,
+              predictedClass: usedModel ? userPredictions[a.uid].segment : null,
+              v: userMetricValues(a.input),
+            }));
+
+      const poolItems = datasetPredictions
+        .filter((item) => !skipIds.has(item.phone.id))
+        .filter((item) => !usedModel || noClassFilter || allowedClasses.includes(item.pred.segment))
+        .map((item) => ({
+          key: `p${item.phone.id}`,
+          uid: null as string | null,
+          name: `${item.phone.brand} ${item.phone.ram}/${item.phone.storage}`,
+          sub: `${item.phone.battery} mAh, ${item.phone.camera} MP, $${Math.round(item.phone.price as number)}`,
+          predictedClass: usedModel ? item.pred.segment : null,
+          v: item.values,
+        }));
+
+      const combined = [...poolItems, ...finalUserItems];
+      const res = topsis(
+        combined.map((r) => r.v),
+        normalizeWeights(weights),
+        ahp.criteria.map((c) => c.type === "cost"),
+      );
+
+      const ranked: RankedRow[] = combined
+        .map((r, i) => ({
+          key: r.key,
+          uid: r.uid,
+          name: r.name,
+          sub: r.sub,
+          predictedClass: r.predictedClass,
+          closeness: res.closeness[i],
+          rank: 0,
+        }))
+        .sort((a, b) => b.closeness - a.closeness)
+        .map((r, i) => ({ ...r, rank: i + 1 }));
+
+      setFinalResult({
+        usedModel,
+        activeClasses: allowedClasses,
+        noFilter: !usedModel || noClassFilter,
+        rows: ranked,
+      });
+      setUnlockedStep(4);
+      goto("hasil");
+    });
+  };
+
+  const visiblePairs = PAIRS.map((pair, k) => ({ pair, k })).filter(
+    ({ pair }) => focusCrit === -1 || pair[0] === focusCrit || pair[1] === focusCrit,
+  );
+
+  const totalLabelPages = Math.max(1, Math.ceil(labeledTableRows.length / PAGE_SIZE));
+  const pagedLabelRows = labeledTableRows.slice(labelPage * PAGE_SIZE, (labelPage + 1) * PAGE_SIZE);
+
+  const rows = finalResult?.rows ?? [];
+  const top = rows.slice(0, 10);
+  const mine = rows.filter((r) => r.uid && r.rank > 10);
+  const topIds = top.filter((r) => r.key.startsWith("p")).map((r) => Number(r.key.slice(1)));
+  const letter = (uid: string | null) => LET[alts.findIndex((a) => a.uid === uid)] ?? "?";
+  const singleSelectedSeg: Segment | null =
+    finalResult && !finalResult.noFilter && finalResult.activeClasses.length === 1
+      ? finalResult.activeClasses[0]
+      : null;
+
+  const currentLoaderStep = loading.steps[loading.step] ?? loading.steps[0];
 
   return (
     <>
@@ -489,6 +587,154 @@ export default function Dashboard() {
           display: inline-block;
           animation: spkPulseDot 1s ease-in-out infinite;
         }
+        .step-locked {
+          opacity: 0.45;
+          pointer-events: none;
+          user-select: none;
+        }
+        .flow-frame {
+          border: 2px solid var(--ink);
+          padding: 22px;
+          background: var(--ground);
+        }
+        .flow-mode-grid {
+          display: grid;
+          grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+          gap: 12px;
+        }
+        .flow-mode-btn {
+          display: flex;
+          flex-direction: column;
+          align-items: flex-start;
+          gap: 4px;
+          padding: 14px 16px;
+          text-align: left;
+          border: 2px solid var(--ink);
+          background: var(--ground);
+          color: var(--ink);
+          cursor: pointer;
+          transition: transform 0.12s ease, box-shadow 0.12s ease;
+        }
+        .flow-mode-btn:hover:not(:disabled) {
+          transform: translate(-2px, -2px);
+          box-shadow: 4px 4px 0 var(--ink);
+        }
+        .flow-mode-btn.active {
+          background: var(--ink);
+          color: var(--ground);
+          box-shadow: 4px 4px 0 color-mix(in srgb, var(--ink) 35%, transparent);
+        }
+        .flow-mode-btn small {
+          font-size: 0.82rem;
+          font-weight: 400;
+          opacity: 0.85;
+          line-height: 1.35;
+        }
+        .confirm-box {
+          margin-top: 18px;
+          padding: 18px 20px;
+          border: 2px solid var(--ink);
+          background: color-mix(in srgb, var(--ink) 4%, var(--ground));
+          box-shadow: 4px 4px 0 var(--ink);
+        }
+        .confirm-box h3 {
+          margin: 0 0 6px;
+          font-size: 1.02rem;
+        }
+        .confirm-meta {
+          display: grid;
+          grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+          gap: 10px;
+          margin: 12px 0 16px;
+          padding: 12px;
+          border: 1.5px solid color-mix(in srgb, var(--ink) 25%, transparent);
+          background: var(--ground);
+          font-size: 0.88rem;
+        }
+        .confirm-meta div span {
+          display: block;
+          font-size: 0.78rem;
+          opacity: 0.7;
+        }
+        .confirm-actions {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 10px;
+          align-items: center;
+        }
+        .btn-action {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          gap: 8px;
+          padding: 10px 18px;
+          font-weight: 700;
+          border: 2px solid var(--ink);
+          background: var(--ground);
+          color: var(--ink);
+          cursor: pointer;
+          transition: transform 0.12s ease, box-shadow 0.12s ease;
+        }
+        .btn-action:hover:not(:disabled) {
+          transform: translate(-1px, -1px);
+          box-shadow: 3px 3px 0 var(--ink);
+        }
+        .btn-action:disabled {
+          opacity: 0.45;
+          cursor: not-allowed;
+        }
+        .btn-action.primary {
+          background: var(--ink);
+          color: var(--ground);
+        }
+        .flow-branch-note {
+          margin: 14px 0 0;
+          padding: 10px 14px;
+          border-left: 3px solid var(--ink);
+          background: color-mix(in srgb, var(--ink) 6%, transparent);
+          font-size: 0.92rem;
+        }
+        .label-box {
+          margin-top: 18px;
+          border: 2px solid var(--ink);
+          padding: 18px 20px;
+        }
+        .class-btn-row {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 10px;
+          margin-top: 10px;
+        }
+        .class-toggle-btn {
+          display: inline-flex;
+          align-items: center;
+          gap: 8px;
+          padding: 9px 15px;
+          border: 2px solid var(--ink);
+          background: var(--ground);
+          color: var(--ink);
+          font-weight: 700;
+          cursor: pointer;
+          transition: transform 0.12s ease, box-shadow 0.12s ease;
+        }
+        .class-toggle-btn:hover {
+          transform: translate(-1px, -1px);
+          box-shadow: 3px 3px 0 var(--ink);
+        }
+        .class-toggle-btn.selected {
+          background: var(--ink);
+          color: var(--ground);
+        }
+        .flow-footer {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          flex-wrap: wrap;
+          gap: 12px;
+          margin-top: 20px;
+          padding-top: 16px;
+          border-top: 1.5px solid color-mix(in srgb, var(--ink) 20%, transparent);
+        }
       `}</style>
 
       {loading.active && (
@@ -498,11 +744,11 @@ export default function Dashboard() {
               <span className="pred-spinner" aria-hidden="true" />
               <h3 className="pred-title">{loading.title}</h3>
             </div>
-            <p className="pred-step">{currentStep.text}</p>
+            <p className="pred-step">{currentLoaderStep.text}</p>
             <div className="pred-track">
-              <div className="pred-fill" style={{ width: `${currentStep.pct}%` }} />
+              <div className="pred-fill" style={{ width: `${currentLoaderStep.pct}%` }} />
             </div>
-            {loading.withModel && (
+            {loading.showSegs && (
               <div className="pred-segs">
                 <span className="pred-dot" style={{ background: "var(--budget)", animationDelay: "0s" }} />
                 <span>Budget</span>
@@ -518,15 +764,15 @@ export default function Dashboard() {
 
       <section className="start" id="mulai">
         <h2>Mulai dari mana?</h2>
-        <p className="hint">Alur: (1) masukkan alternatif ponsel, (2) tentukan bobot matriks Saaty, lalu (3) pilih apakah kelas diprediksi model sebelum melihat peringkat.</p>
+        <p className="hint">Ikuti alur berurutan: isi alternatif dan bobot Saaty, tentukan penggunaan model klasifikasi & kelas alternatif, lalu lihat peringkat TOPSIS.</p>
         <div className="btnrow">
           <button className="big" disabled={loading.active} onClick={startTemplate}>
-            {loading.active ? "Memproses..." : "Pakai template"}
-            <small>3 kandidat contoh dan matriks Saaty siap pakai, langsung diprediksi</small>
+            Pakai template
+            <small>3 kandidat contoh dan bobot Saaty siap pakai, lanjut ke pilihan model</small>
           </button>
           <button className="big" disabled={loading.active} onClick={startManual}>
             Isi sendiri
-            <small>Masukkan alternatif manual, atur matriks Saaty, lalu jalankan prediksi</small>
+            <small>Masukkan alternatif manual, atur matriks Saaty, lalu pilih alur model</small>
           </button>
         </div>
       </section>
@@ -538,27 +784,14 @@ export default function Dashboard() {
             <h3>Daftar alternatif ({alts.length})</h3>
             {alts.length === 0 && <p className="hint">Belum ada. Tambahkan lewat formulir, pilih dari dataset, atau unggah CSV.</p>}
             <ul className="alts">
-              {alts.map((a, i) => {
-                const pr = predMap[a.uid];
-                return (
-                  <li key={a.uid}>
-                    <span className="badge">{LET[i]}</span>
-                    <span className="an"><b>{a.name}</b><small>{a.input.ram}/{a.input.storage}, {a.input.battery} mAh, ${a.input.price}</small></span>
-                    {hasProcessed && processedWithModel && pr && !dirty ? (
-                      <span className="chipseg" style={{ background: COLOR[pr.segment] }}>{pr.segment} {pct(pr.probabilities[pr.segment])}</span>
-                    ) : (
-                      <span className="hint" style={{ margin: 0, fontSize: "0.8rem" }}>Belum diprediksi</span>
-                    )}
-                    <button className="x" aria-label={`Hapus ${a.name}`} onClick={() => removeAlt(a.uid)}>Hapus</button>
-                  </li>
-                );
-              })}
+              {alts.map((a, i) => (
+                <li key={a.uid}>
+                  <span className="badge">{LET[i]}</span>
+                  <span className="an"><b>{a.name}</b><small>{a.input.ram}/{a.input.storage}, {a.input.battery} mAh, ${a.input.price}</small></span>
+                  <button className="x" aria-label={`Hapus ${a.name}`} onClick={() => removeAlt(a.uid)}>Hapus</button>
+                </li>
+              ))}
             </ul>
-            {alts.length > 0 && (
-              <div className="presets" style={{ marginTop: 12 }}>
-                <button className="solid" onClick={() => goto("bobot")}>Lanjut ke Bobot Kriteria →</button>
-              </div>
-            )}
 
             <h3 style={{ marginTop: 22 }}>Template alternatif</h3>
             <p className="hint">Unduh CSV, isi di Excel atau Sheets, lalu unggah lagi. Nama kolom jangan diubah.</p>
@@ -578,7 +811,21 @@ export default function Dashboard() {
                 {phones.filter((p) => p.brand === brand && p.price !== null).map((p) => <option key={p.id} value={p.id}>{p.ram}/{p.storage}, {p.battery} mAh, ${Math.round(p.price as number)}</option>)}
               </select>
             </div>
+
+            <div className="presets" style={{ marginTop: 18 }}>
+              <button
+                className="solid"
+                disabled={alts.length === 0}
+                onClick={() => {
+                  setUnlockedStep((s) => (s < 2 ? 2 : s));
+                  goto("bobot");
+                }}
+              >
+                {alts.length === 0 ? "Tambahkan minimal 1 alternatif" : "Next: Atur Bobot Kriteria →"}
+              </button>
+            </div>
           </div>
+
           <div>
             <h3>Tambah alternatif baru</h3>
             <div className="fld" style={{ gridTemplateColumns: "1fr" }}>
@@ -601,148 +848,398 @@ export default function Dashboard() {
         </div>
       </section>
 
-      <BobotSection
-        seg={activeSeg}
-        customPairs={customPairs}
-        weights={weights}
-        analysis={analysis}
-        onChangePairs={(next) => {
-          setCustomPairs(next);
-          if (hasProcessed) setDirty(true);
-        }}
-      />
+      <section className={`step ${unlockedStep < 2 ? "step-locked" : ""}`} id="bobot" aria-disabled={unlockedStep < 2}>
+        <h2><span>2</span>Bobot kriteria (Matriks Prioritas Saaty)</h2>
+        {unlockedStep < 2 ? (
+          <p className="hint">Selesaikan Langkah 1 dan klik <b>Next</b> untuk membuka pengaturan bobot matriks Saaty.</p>
+        ) : (
+          <>
+            <p className="hint">Bandingkan tingkat kepentingan antarkriteria memakai skala prioritas Saaty (1 sampai 9). Sistem menghitung bobot dan menguji konsistensi CR.</p>
 
-      <section className="step" id="prediksi">
-        <h2><span>3</span>Prediksi kelas & proses</h2>
-        <p className="hint">Setelah data alternatif dan bobot kriteria terisi, tentukan apakah ingin memprediksi kelas segmen menggunakan model Random Forest atau langsung menghitung peringkat TOPSIS.</p>
+            <div className="cols">
+              <div>
+                <div className="presets" style={{ marginBottom: 10 }}>
+                  {crit.map((c, idx) => (
+                    <button key={c.code} aria-pressed={focusCrit === idx} onClick={() => setFocusCrit(idx)}>
+                      {c.name}
+                    </button>
+                  ))}
+                  <button aria-pressed={focusCrit === -1} onClick={() => setFocusCrit(-1)}>
+                    Semua ({PAIRS.length})
+                  </button>
+                </div>
 
-        <div className="presets">
-          <button aria-pressed={useModel} onClick={() => setUseModel(true)}>
-            Prediksi kelas dengan model (Random Forest)
-          </button>
-          <button aria-pressed={!useModel} onClick={() => setUseModel(false)}>
-            Tanpa prediksi model (pilih segmen manual)
-          </button>
-        </div>
+                <div className="pairs">
+                  {visiblePairs.map(({ pair: [i, j], k }) => (
+                    <div className="pr" key={k}>
+                      <label htmlFor={`pr${k}`}>{crit[i].name} <small>vs</small> {crit[j].name}</label>
+                      <select
+                        id={`pr${k}`}
+                        value={Math.max(0, SAATY.indexOf(customPairs[k]))}
+                        onChange={(e) => updatePair(k, SAATY[Number(e.target.value)])}
+                      >
+                        {SAATY.map((s, x) => (
+                          <option key={x} value={x}>{saatyLabel(s, crit[i].name, crit[j].name)}</option>
+                        ))}
+                      </select>
+                    </div>
+                  ))}
+                </div>
 
-        {!useModel && (
-          <div className="presets" style={{ marginTop: 10 }}>
-            <span className="hint" style={{ margin: "6px 6px 0 0" }}>Segmen pembanding manual:</span>
-            {SEGS.map((s) => (
-              <button key={s} aria-pressed={manualSeg === s} onClick={() => setManualSeg(s)}>
-                {s}
-              </button>
-            ))}
-          </div>
-        )}
+                <div className="presets" style={{ marginTop: 12 }}>
+                  {TEMPLATES.map((t) => (
+                    <button
+                      key={t.id}
+                      onClick={() => {
+                        setCustomPairs([...t.pairs]);
+                        invalidateDownstream(2);
+                      }}
+                    >
+                      Preset {t.id}
+                    </button>
+                  ))}
+                  <button
+                    onClick={() => {
+                      setCustomPairs([...EQUAL]);
+                      invalidateDownstream(2);
+                    }}
+                  >
+                    Reset 1:1
+                  </button>
+                </div>
+              </div>
 
-        <div className="presets" style={{ marginTop: 14 }}>
-          <button className="solid" disabled={loading.active || alts.length === 0} onClick={handleRunStep}>
-            {alts.length === 0
-              ? "Isi minimal 1 alternatif di Langkah 1"
-              : useModel
-                ? "Prediksi Kelas & Hitung Peringkat"
-                : `Hitung Peringkat di ${manualSeg} Tanpa Prediksi`}
-          </button>
-        </div>
+              <div>
+                <h3>Bobot hasil</h3>
+                {crit.map((c, j) => (
+                  <div className="wb" key={c.code}>
+                    <span>{c.name}{c.type === "cost" ? " (cost)" : ""}</span>
+                    <span className="wt"><i style={{ width: `${(weights[j] / 0.6) * 100}%` }} /></span>
+                    <b>{pct(weights[j])}</b>
+                  </div>
+                ))}
 
-        {dirty && hasProcessed && (
-          <p className="warn" style={{ marginTop: 10 }}>
-            Ada perubahan pada data alternatif atau bobot kriteria. Klik tombol di atas untuk memperbarui hasil.
-          </p>
+                <div className={analysis.consistent ? "cons ok" : "cons bad"} role="status">
+                  <b>{analysis.consistent ? "Konsisten" : "Belum konsisten"}: CR = {f(analysis.cr, 3)}</b>
+                  <span>λmax {f(analysis.lambdaMax, 3)}, CI {f(analysis.ci, 3)}, RI 1,32, batas CR {f(CR_LIMIT, 1)}</span>
+                  {!analysis.consistent && (
+                    <span>
+                      Paling bertentangan: {crit[analysis.worst.i].name} vs {crit[analysis.worst.j].name}. Saran: {saatyLabel(analysis.worst.suggest, crit[analysis.worst.i].name, crit[analysis.worst.j].name)}.{" "}
+                      <button
+                        className="lnk"
+                        onClick={() => {
+                          updatePair(analysis.worst.k, analysis.worst.suggest);
+                          if (focusCrit !== -1) setFocusCrit(analysis.worst.i);
+                        }}
+                      >
+                        Terapkan saran
+                      </button>
+                    </span>
+                  )}
+                </div>
+
+                <div className="presets" style={{ marginTop: 16 }}>
+                  <button
+                    className="solid"
+                    onClick={() => {
+                      setUnlockedStep((s) => (s < 3 ? 3 : s));
+                      goto("prediksi");
+                    }}
+                  >
+                    Next: Lanjut ke Prediksi Model →
+                  </button>
+                </div>
+              </div>
+            </div>
+          </>
         )}
       </section>
 
-      <section className="step" id="hasil">
-        <h2><span>4</span>Hasil peringkat</h2>
-        <PriceMap
-          phones={phones}
-          marks={alts.map((a, i) => ({ price: a.input.price as number, label: LET[i] }))}
-          segment={rows.length ? activeSeg : null}
-          top={topIds}
-        />
-
-        {hasProcessed && processedWithModel && rows.length > 0 && (
-          <div className="presets" style={{ marginTop: 14 }}>
-            <span className="hint" style={{ margin: "6px 6px 0 0" }}>Segmen pembanding:</span>
-            <button aria-pressed={segOverride === "auto"} onClick={() => setSegOverride("auto")}>
-              Otomatis ({firstPredSeg ?? activeSeg})
-            </button>
-            {SEGS.map((s) => (
-              <button key={s} aria-pressed={segOverride === s} onClick={() => setSegOverride(s)}>
-                {s}
+      <section className={`step ${unlockedStep < 3 ? "step-locked" : ""}`} id="prediksi" aria-disabled={unlockedStep < 3}>
+        <h2><span>3</span>Prediksi model & pemilihan kelas alternatif</h2>
+        {unlockedStep < 3 ? (
+          <p className="hint">Selesaikan Langkah 1 dan Langkah 2 terlebih dahulu untuk membuka tahap ini.</p>
+        ) : (
+          <div className="flow-frame">
+            <div className="flow-mode-grid">
+              <button
+                type="button"
+                className={`flow-mode-btn ${modelChoice === "use" ? "active" : ""}`}
+                aria-pressed={modelChoice === "use"}
+                disabled={loading.active}
+                onClick={() => handleSelectModelChoice("use")}
+              >
+                <b>Gunakan model</b>
+                <small>Klasifikasikan kelas segmen (Budget, Mid-range, Flagship) dengan Random Forest terlebih dahulu.</small>
               </button>
-            ))}
+              <button
+                type="button"
+                className={`flow-mode-btn ${modelChoice === "skip" ? "active" : ""}`}
+                aria-pressed={modelChoice === "skip"}
+                disabled={loading.active}
+                onClick={() => handleSelectModelChoice("skip")}
+              >
+                <b>Tidak gunakan model</b>
+                <small>Lewati tahap pelabelan model dan langsung proses semua kandidat tanpa filter kelas.</small>
+              </button>
+            </div>
+
+            {modelChoice === null && (
+              <p className="flow-branch-note">
+                Pilih <b>Gunakan model</b> untuk melakukan konfirmasi pelabelan Random Forest, atau <b>Tidak gunakan model</b> untuk melewati pelabelan.
+              </p>
+            )}
+
+            {modelChoice === "use" && !modelConfirmed && (
+              <div className="confirm-box" role="region" aria-label="Konfirmasi penggunaan model">
+                <h3>Konfirmasi Penggunaan Model Klasifikasi</h3>
+                <p className="hint" style={{ margin: 0 }}>
+                  Sistem akan melabeli seluruh alternatif pilihanmu beserta data pembanding menggunakan model <b>Random Forest</b> sebelum masuk ke pemilihan kelas.
+                </p>
+                <div className="confirm-meta">
+                  <div>
+                    <span>Model & Fitur</span>
+                    <b>Random Forest (150 pohon, 11 fitur)</b>
+                  </div>
+                  <div>
+                    <span>Data yang Dilabeli</span>
+                    <b>{alts.length} alternatif + {datasetPredictions.length} dataset</b>
+                  </div>
+                  <div>
+                    <span>Bobot Kriteria Saaty</span>
+                    <b>{analysis.consistent ? `Konsisten (CR = ${f(analysis.cr, 3)})` : `CR = ${f(analysis.cr, 3)}`}</b>
+                  </div>
+                </div>
+                <div className="confirm-actions">
+                  <button
+                    type="button"
+                    className="btn-action primary"
+                    disabled={loading.active}
+                    onClick={handleConfirmUseModel}
+                  >
+                    Konfirmasi & Jalankan Model
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-action"
+                    disabled={loading.active}
+                    onClick={handleCancelUseModel}
+                  >
+                    Batal
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {modelChoice === "use" && modelConfirmed && (
+              <div className="label-box">
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                  <h3 style={{ margin: 0 }}>Hasil pelabelan</h3>
+                  <span className="hint" style={{ margin: 0 }}>
+                    Menampilkan {labelPage * PAGE_SIZE + 1}–{Math.min((labelPage + 1) * PAGE_SIZE, labeledTableRows.length)} dari {labeledTableRows.length} data
+                  </span>
+                </div>
+
+                <div className="scroll" style={{ marginTop: 10 }}>
+                  <table className="tbl">
+                    <thead>
+                      <tr>
+                        <th>No</th>
+                        <th>Alternatif / Ponsel</th>
+                        <th>Spesifikasi</th>
+                        <th>Kelas</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {pagedLabelRows.map((item, idx) => {
+                        const rowNumber = labelPage * PAGE_SIZE + idx + 1;
+                        return (
+                          <tr key={item.key}>
+                            <td><b>{rowNumber}</b></td>
+                            <td>
+                              {item.uid && <span className="badge" style={{ marginRight: 8 }}>{letter(item.uid)}</span>}
+                              <b>{item.name}</b>
+                            </td>
+                            <td><small>{item.spec}</small></td>
+                            <td>
+                              <span className="chipseg" style={{ background: COLOR[item.predictedClass] }}>
+                                {item.predictedClass} {pct(item.probability)}
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="presets" style={{ marginTop: 10 }}>
+                  <button type="button" disabled={labelPage === 0} onClick={() => setLabelPage((p) => Math.max(0, p - 1))}>
+                    ← Sebelumnya
+                  </button>
+                  <span className="hint" style={{ margin: "6px 4px 0" }}>
+                    Halaman {labelPage + 1} / {totalLabelPages}
+                  </span>
+                  <button type="button" disabled={labelPage >= totalLabelPages - 1} onClick={() => setLabelPage((p) => Math.min(totalLabelPages - 1, p + 1))}>
+                    Berikutnya →
+                  </button>
+                </div>
+
+                <div style={{ marginTop: 18 }}>
+                  <p style={{ margin: 0, fontWeight: 700 }}>
+                    Pilih data berdasarkan kelas yang ingin dijadikan alternatif
+                  </p>
+                  <div className="class-btn-row">
+                    {SEGS.map((seg) => {
+                      const checked = !noClassFilter && selectedClasses.includes(seg);
+                      return (
+                        <button
+                          key={seg}
+                          type="button"
+                          className={`class-toggle-btn ${checked ? "selected" : ""}`}
+                          aria-pressed={checked}
+                          onClick={() => toggleClassCheckbox(seg)}
+                        >
+                          <span
+                            style={{
+                              width: 11,
+                              height: 11,
+                              borderRadius: "50%",
+                              background: COLOR[seg],
+                              border: checked ? "1.5px solid var(--ground)" : "none",
+                              display: "inline-block",
+                            }}
+                          />
+                          <span>{checked ? `✓ ${seg}` : seg}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div style={{ marginTop: 12 }}>
+                    <button
+                      type="button"
+                      className={`btn-action ${noClassFilter ? "primary" : ""}`}
+                      aria-pressed={noClassFilter}
+                      onClick={handleSelectNoChoice}
+                    >
+                      {noClassFilter ? "✓ Tidak memilih (Semua kelas)" : "Tidak memilih"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {modelChoice === "skip" && (
+              <div className="label-box">
+                <p className="hint" style={{ marginTop: 0 }}>
+                  Pelabelan model dilewati. Sistem langsung memakai mode <b>Tidak memilih</b> (seluruh alternatif diproses tanpa pemilahan kelas model).
+                </p>
+                <button type="button" className="btn-action primary" aria-pressed={true}>
+                  ✓ Tidak memilih
+                </button>
+              </div>
+            )}
+
+            <div className="flow-footer">
+              <span className="hint" style={{ margin: 0 }}>
+                {modelChoice === null
+                  ? "Pilih Gunakan model atau Tidak gunakan model untuk melanjutkan."
+                  : modelChoice === "use" && !modelConfirmed
+                    ? "Klik Konfirmasi & Jalankan Model terlebih dahulu sebelum lanjut."
+                    : !canProceedSketch
+                      ? "Pilih minimal satu tombol kelas atau klik Tidak memilih sebelum lanjut."
+                      : "Siap menghitung peringkat TOPSIS."}
+              </span>
+              <button
+                type="button"
+                className="btn-action primary"
+                disabled={!canProceedSketch || loading.active || alts.length === 0}
+                onClick={handleSketchNext}
+              >
+                Next →
+              </button>
+            </div>
           </div>
         )}
+      </section>
 
-        {!hasProcessed || rows.length === 0 ? (
-          <p className="sentence" style={{ marginTop: 12 }}>
-            {alts.length === 0
-              ? "Tambahkan minimal satu alternatif di Langkah 1, atur bobot di Langkah 2, lalu jalankan proses di Langkah 3."
-              : "Klik tombol proses pada Langkah 3 untuk menjalankan prediksi dan menampilkan peringkat."}
-          </p>
+      <section className={`step ${unlockedStep < 4 || !finalResult ? "step-locked" : ""}`} id="hasil" aria-disabled={unlockedStep < 4 || !finalResult}>
+        <h2><span>4</span>Hasil peringkat</h2>
+        {unlockedStep < 4 || !finalResult ? (
+          <p className="hint">Hasil peringkat terkunci. Selesaikan pemilihan pada Langkah 3 dan klik <b>Next</b> untuk membuka hasil.</p>
         ) : (
-          <div className="cols" style={{ marginTop: 10 }}>
-            <div>
-              <p className="sentence">
-                Dibandingkan dengan {rows.length - alts.length} ponsel di segmen{" "}
-                <b style={{ boxShadow: `inset 0 -0.38em 0 ${COLOR[activeSeg]}` }}>{activeSeg}</b>
-                {processedWithModel ? " (hasil prediksi model)." : " (dipilih tanpa prediksi model)."}
-              </p>
-              {analysis && !analysis.consistent && (
-                <p className="warn">Bobotmu belum konsisten (CR {f(analysis.cr, 3)}). Peringkat tetap dihitung, tapi perbaiki matriks di langkah 2 dulu.</p>
-              )}
-              {mism.map(({ a, i, p }) => (
-                <p className="warn" key={a.uid}>
-                  {LET[i]} ({a.name}) ditebak model sebagai {p?.segment}, tetapi dibandingkan di pool {activeSeg}.
+          <>
+            <PriceMap
+              phones={phones}
+              marks={alts.map((a, i) => ({ price: a.input.price as number, label: LET[i] }))}
+              segment={singleSelectedSeg}
+              top={topIds}
+            />
+
+            <div className="cols" style={{ marginTop: 14 }}>
+              <div>
+                <p className="sentence">
+                  {finalResult.usedModel
+                    ? finalResult.noFilter
+                      ? `Memeringkat ${rows.length} ponsel dari semua kelas hasil pelabelan model (Tidak memilih filter kelas).`
+                      : `Memeringkat ${rows.length} ponsel pada kelas terpilih: ${finalResult.activeClasses.join(", ")}.`
+                    : `Memeringkat ${rows.length} ponsel langsung tanpa prediksi kelas model (Tidak memilih).`}
                 </p>
-              ))}
-              <table className="tbl">
-                <thead>
-                  <tr>
-                    <th></th>
-                    <th>Alternatif</th>
-                    <th>{processedWithModel ? "Tebakan model" : "Mode kelas"}</th>
-                    <th>Urutan</th>
-                    <th>V</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {alts.map((a, i) => {
-                    const r = rows.find((x) => x.uid === a.uid);
-                    const p = predMap[a.uid];
-                    return (
-                      <tr key={a.uid}>
-                        <td><span className="badge">{LET[i]}</span></td>
-                        <td><b>{a.name}</b></td>
-                        <td>
-                          {processedWithModel && p
-                            ? `${p.segment} ${pct(p.probabilities[p.segment])}${p.ambiguous ? " (tipis)" : ""}`
-                            : `Tanpa prediksi (${activeSeg})`}
-                        </td>
-                        <td><b>{r?.rank}</b> dari {rows.length}</td>
-                        <td>{f(r?.closeness ?? 0, 3)}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+
+                {!analysis.consistent && (
+                  <p className="warn">Bobotmu belum konsisten (CR {f(analysis.cr, 3)}). Peringkat tetap dihitung, tapi perbaiki matriks di Langkah 2 jika diperlukan.</p>
+                )}
+
+                <table className="tbl">
+                  <thead>
+                    <tr>
+                      <th></th>
+                      <th>Alternatif</th>
+                      <th>{finalResult.usedModel ? "Kelas model" : "Status kelas"}</th>
+                      <th>Urutan</th>
+                      <th>V</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {alts.map((a, i) => {
+                      const r = rows.find((x) => x.uid === a.uid);
+                      return (
+                        <tr key={a.uid}>
+                          <td><span className="badge">{LET[i]}</span></td>
+                          <td><b>{a.name}</b></td>
+                          <td>
+                            {finalResult.usedModel && r?.predictedClass
+                              ? `${r.predictedClass} ${pct(userPredictions[a.uid].probabilities[r.predictedClass])}`
+                              : "Tanpa prediksi model"}
+                          </td>
+                          <td><b>{r?.rank}</b> dari {rows.length}</td>
+                          <td>{f(r?.closeness ?? 0, 3)}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              <div>
+                <h3>Peringkat TOPSIS</h3>
+                <ol className="rank">
+                  {[...top, ...mine].map((r, i) => (
+                    <li key={r.key} className={r.uid ? "rk me" : "rk"} style={r.uid && i >= top.length && i === top.length ? { marginTop: 14 } : undefined}>
+                      <span className="n">{r.uid ? letter(r.uid) : r.rank}</span>
+                      <span className="nm">
+                        <b>{r.name}</b>
+                        <small>{r.uid ? `Urutan ${r.rank}. ` : ""}{r.sub}</small>
+                      </span>
+                      <span className="bar"><i style={{ width: `${r.closeness * 100}%` }} /></span>
+                      <span className="v">{f(r.closeness, 3)}</span>
+                    </li>
+                  ))}
+                </ol>
+              </div>
             </div>
-            <div>
-              <h3>Peringkat di {activeSeg}</h3>
-              <ol className="rank">
-                {[...top, ...mine].map((r, i) => (
-                  <li key={r.key} className={r.uid ? "rk me" : "rk"} style={r.uid && i >= top.length && i === top.length ? { marginTop: 14 } : undefined}>
-                    <span className="n">{r.uid ? letter(r.uid) : r.rank}</span>
-                    <span className="nm"><b>{r.name}</b><small>{r.uid ? `Urutan ${r.rank}. ` : ""}{r.sub}</small></span>
-                    <span className="bar"><i style={{ width: `${r.closeness * 100}%` }} /></span>
-                    <span className="v">{f(r.closeness, 3)}</span>
-                  </li>
-                ))}
-              </ol>
-            </div>
-          </div>
+          </>
         )}
       </section>
     </>
