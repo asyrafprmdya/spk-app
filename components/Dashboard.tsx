@@ -277,8 +277,8 @@ export default function Dashboard() {
     setNoClassFilter(false);
     setLabelPage(0);
     setFinalResult(null);
-    setUnlockedStep(3);
-    goto("prediksi");
+    setUnlockedStep(1);
+    goto("alternatif");
   };
 
   const startManual = () => {
@@ -768,7 +768,7 @@ export default function Dashboard() {
         <div className="btnrow">
           <button className="big" disabled={loading.active} onClick={startTemplate}>
             Pakai template
-            <small>3 kandidat contoh dan bobot Saaty siap pakai, lanjut ke pilihan model</small>
+            <small>Isi otomatis 3 kandidat contoh & bobot Saaty, mulai dari Langkah 1</small>
           </button>
           <button className="big" disabled={loading.active} onClick={startManual}>
             Isi sendiri

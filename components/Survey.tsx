@@ -40,7 +40,7 @@ export default function Survey() {
   const avg = list.length ? list.reduce((s, r) => s + r.s, 0) / list.length : 0;
   return (
     <section className="step" id="kuesioner">
-      <h2><span>4</span>Kuesioner kegunaan (SUS)</h2>
+      <h2><span>5</span>Kuesioner kegunaan (SUS)</h2>
       <p className="hint">Setelah mencoba sistem, isi 10 pernyataan ini. 1 = sangat tidak setuju, 5 = sangat setuju. Jawaban tersimpan di browser ini saja.</p>
       <div className="fld" style={{ gridTemplateColumns: "1fr", maxWidth: 360 }}>
         <label htmlFor="rn">Nama responden (boleh dikosongkan)</label>

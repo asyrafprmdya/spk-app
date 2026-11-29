@@ -18,7 +18,7 @@ export default function Home() {
       <header className="head">
         <h1>Segmen dulu, baru peringkat.</h1>
         <p>
-          Harga Budget, Mid-range, dan Flagship saling menumpuk, jadi harga saja tidak bisa menentukan segmen. Random Forest menebak segmen dari spesifikasi, bobot kriteria disusun lewat matriks perbandingan AHP (bisa kamu isi sendiri), lalu TOPSIS memeringkat alternatif.
+          Harga Budget, Mid-range, dan Flagship saling menumpuk, jadi harga saja tidak bisa menentukan segmen. Random Forest menebak segmen dari spesifikasi, bobot kriteria disusun lewat matriks perbandingan AHP, lalu TOPSIS memeringkat alternatif, Model Machine Learning yang digunakan adalah Random Forest dengan Skor Akurasi 87%.
         </p>
       </header>
       <Dashboard />
